@@ -1,0 +1,276 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Space Dodger — простая HTML игра</title>
+  <style>
+    :root{--bg:#0b1020;--accent:#58d68d;--muted:#9aa4b2}
+    html,body{height:100%;margin:0;font-family:Inter, ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, 'Helvetica Neue', Arial}
+    body{background:linear-gradient(180deg,#051021 0%, #0b1020 100%);display:flex;align-items:center;justify-content:center;color:#e6eef6}
+    .wrap{width:960px;max-width:95vw;padding:18px;border-radius:12px;background:linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01));box-shadow:0 8px 30px rgba(2,6,23,0.6)}
+    header{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
+    h1{font-size:20px;margin:0}
+    .controls{display:flex;gap:8px;align-items:center}
+    button{background:transparent;border:1px solid rgba(255,255,255,0.06);padding:8px 12px;border-radius:10px;color:var(--muted);cursor:pointer}
+    button.primary{background:linear-gradient(90deg,var(--accent),#3ec4d8);color:#021117;border:none}
+    canvas{display:block;background:linear-gradient(180deg, rgba(10,14,30,0.6), rgba(4,8,16,0.4));border-radius:8px;width:100%;height:560px}
+    .hud{display:flex;gap:12px;align-items:center;color:var(--muted);margin-top:10px}
+    .big{font-weight:700;color:#fff}
+    .center{display:flex;align-items:center;justify-content:center;gap:8px}
+    .overlay{position:absolute;inset:0;display:flex;align-items:center;justify-content:center}
+    .panel{background:rgba(2,6,12,0.7);padding:18px;border-radius:10px;text-align:center}
+    .hint{font-size:13px;color:var(--muted);margin-top:8px}
+    @media (max-width:600px){canvas{height:420px}}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>Space Dodger</h1>
+      <div class="controls">
+        <button id="restart" class="primary">Запустить заново</button>
+        <button id="pause">Пауза</button>
+      </div>
+    </header>
+
+    <div style="position:relative">
+      <canvas id="game"></canvas>
+      <div id="overlay" class="overlay" style="pointer-events:none;">
+        <!-- overlay for messages -->
+      </div>
+    </div>
+
+    <div class="hud">
+      <div>Очки: <span id="score" class="big">0</span></div>
+      <div>Лучший: <span id="best" class="big">0</span></div>
+      <div class="center" style="margin-left:auto">Управление: ← → или A D / на мобильных — нажимай слева/справа</div>
+    </div>
+    <div class="hint">Цель — избегать астероидов как можно дольше. Очки начисляются за каждую секунду выживания + дополнительно при успешном уклонении.</div>
+  </div>
+
+<script>
+// Простая аркадная игра — управляем космическим кораблём, уклоняясь от астероидов
+(() => {
+  const canvas = document.getElementById('game');
+  const ctx = canvas.getContext('2d');
+  const scoreEl = document.getElementById('score');
+  const bestEl = document.getElementById('best');
+  const overlay = document.getElementById('overlay');
+  const pauseBtn = document.getElementById('pause');
+  const restartBtn = document.getElementById('restart');
+
+  // размеры
+  function resize(){
+    const ratio = window.devicePixelRatio || 1;
+    canvas.width = Math.floor(canvas.clientWidth * ratio);
+    canvas.height = Math.floor(canvas.clientHeight * ratio);
+    ctx.setTransform(ratio,0,0,ratio,0,0);
+  }
+  window.addEventListener('resize', resize);
+  resize();
+
+  // состояние игры
+  let running = false;
+  let paused = false;
+  let score = 0;
+  let best = Number(localStorage.getItem('sd_best') || 0);
+  bestEl.textContent = best;
+
+  // игрок
+  const player = {x:0,y:0,w:44,h:30,speed:320};
+
+  // астероиды
+  const asteroids = [];
+  let spawnTimer = 0;
+  let spawnInterval = 0.9; // seconds
+  let lastTime = 0;
+
+  // input
+  const input = {left:false,right:false,paused:false};
+  window.addEventListener('keydown', e => {
+    if(e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') input.left = true;
+    if(e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') input.right = true;
+    if(e.key === ' ' || e.key === 'Spacebar') togglePause();
+  });
+  window.addEventListener('keyup', e => {
+    if(e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') input.left = false;
+    if(e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') input.right = false;
+  });
+
+  // мобильное управление: тапы по левой/правой половине canvas
+  canvas.addEventListener('pointerdown', e => {
+    const rect = canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    if(x < rect.width/2) input.left = true; else input.right = true;
+  });
+  canvas.addEventListener('pointerup', e => { input.left = false; input.right = false; });
+
+  // утилиты
+  function rand(min,max){return Math.random()*(max-min)+min}
+  function rectsOverlap(a,b){return a.x < b.x+b.w && a.x+a.w > b.x && a.y < b.y+b.h && a.y+a.h > b.y}
+
+  function start(){
+    running = true; paused = false; score = 0; spawnTimer = 0; asteroids.length = 0; spawnInterval = 0.9; lastTime = performance.now();
+    player.x = canvas.clientWidth/2 - player.w/2;
+    player.y = canvas.clientHeight - player.h - 16;
+    overlay.innerHTML = '';
+    requestAnimationFrame(loop);
+  }
+
+  function gameOver(){
+    running = false;
+    if(score > best){ best = Math.floor(score); localStorage.setItem('sd_best', best); bestEl.textContent = best; }
+    showPanel('Игра окончена', `Ваш счёт: ${Math.floor(score)}<br><button id="again">Играть снова</button>`);
+    document.getElementById('again').addEventListener('click', () => { start(); });
+  }
+
+  function showPanel(title, html){
+    overlay.style.pointerEvents = 'auto';
+    overlay.innerHTML = `<div class="panel"><h2 style="margin:0 0 8px">${title}</h2><div>${html}</div></div>`;
+  }
+
+  function togglePause(){
+    if(!running) return;
+    paused = !paused;
+    pauseBtn.textContent = paused ? 'Продолжить' : 'Пауза';
+    if(paused) showPanel('Пауза', 'нажмите пробел или кнопку «Продолжить»'); else { overlay.innerHTML=''; overlay.style.pointerEvents='none'; }
+  }
+
+  pauseBtn.addEventListener('click', togglePause);
+  restartBtn.addEventListener('click', () => { start(); });
+
+  // основной цикл
+  function loop(t){
+    if(!running) return;
+    const dt = Math.min(0.05, (t - lastTime) / 1000);
+    lastTime = t;
+    if(!paused){
+      update(dt);
+      render();
+      score += dt * 10; // базовые очки за выживание
+      scoreEl.textContent = Math.floor(score);
+    }
+    requestAnimationFrame(loop);
+  }
+
+  function update(dt){
+    // движение игрока
+    if(input.left) player.x -= player.speed * dt;
+    if(input.right) player.x += player.speed * dt;
+    // границы
+    player.x = Math.max(8, Math.min(canvas.clientWidth - player.w - 8, player.x));
+
+    // спавн астероидов
+    spawnTimer += dt;
+    // с течением времени увеличиваем сложность
+    spawnInterval = Math.max(0.38, 0.9 - (score/200));
+    if(spawnTimer > spawnInterval){
+      spawnTimer = 0;
+      const size = rand(18, 64);
+      asteroids.push({x: rand(8, canvas.clientWidth - size - 8), y: -size, w: size, h: size, vy: rand(80, 220) + score/6, rot: rand(0,Math.PI*2), vrota: rand(-1,1)});
+    }
+
+    // обновление астероидов
+    for(let i=asteroids.length-1;i>=0;i--){
+      const a = asteroids[i];
+      a.y += a.vy * dt;
+      a.rot += a.vrota * dt;
+      if(a.y > canvas.clientHeight + 40){
+        asteroids.splice(i,1);
+        // награда за избежание
+        score += 7;
+      } else if(rectsOverlap(a, player)){
+        // столкновение
+        gameOver();
+        return;
+      }
+    }
+  }
+
+  function render(){
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    ctx.clearRect(0,0,w,h);
+
+    // звёзды фон
+    drawStarField();
+
+    // игрок — небольшой корабль
+    drawShip(player.x, player.y, player.w, player.h);
+
+    // астероиды
+    for(const a of asteroids) drawAsteroid(a);
+
+    // футуристический HUD
+    ctx.save();
+    ctx.globalAlpha = 0.12;
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0,h-36,w,36);
+    ctx.restore();
+  }
+
+  // рисовальные хелперы
+  const starCache = Array.from({length:70}, () => ({x:Math.random(), y:Math.random(), s:Math.random()*1.2+0.2}));
+  function drawStarField(){
+    const w = canvas.clientWidth, h = canvas.clientHeight;
+    for(const s of starCache){
+      ctx.beginPath(); ctx.globalAlpha = 0.9 * s.s; ctx.fillStyle = '#8fb3ff'; ctx.arc(s.x*w, (s.y + (score%60)/300)*h, s.s, 0, Math.PI*2); ctx.fill();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  function drawShip(x,y,w,h){
+    // корпус
+    ctx.save();
+    ctx.translate(x + w/2, y + h/2);
+    ctx.beginPath();
+    ctx.moveTo(-w/2, h/2);
+    ctx.quadraticCurveTo(0, -h/1.5, w/2, h/2);
+    ctx.closePath();
+    // градиент
+    const g = ctx.createLinearGradient(-w/2, -h/2, w/2, h/2);
+    g.addColorStop(0,'#6ff7c8'); g.addColorStop(1,'#2bbbd5');
+    ctx.fillStyle = g; ctx.fill();
+    // окно
+    ctx.fillStyle = 'rgba(2,6,25,0.6)'; ctx.beginPath(); ctx.ellipse(0, h/6, w*0.22, h*0.22, 0, 0, Math.PI*2); ctx.fill();
+    // эмиссия
+    ctx.beginPath(); ctx.moveTo(-w*0.28, h/2); ctx.lineTo(0, h/1.6); ctx.lineTo(w*0.28, h/2); ctx.closePath(); ctx.fillStyle = 'rgba(255,255,255,0.06)'; ctx.fill();
+    ctx.restore();
+  }
+
+  function drawAsteroid(a){
+    ctx.save();
+    ctx.translate(a.x + a.w/2, a.y + a.h/2);
+    ctx.rotate(a.rot);
+    ctx.beginPath();
+    // рисуем «неправильный» круг
+    const spikes = 7; const r = a.w/2;
+    for(let i=0;i<spikes;i++){
+      const ang = i*(Math.PI*2)/spikes;
+      const rad = r*(0.6 + 0.5*Math.random());
+      const px = Math.cos(ang)*rad; const py = Math.sin(ang)*rad;
+      if(i===0) ctx.moveTo(px,py); else ctx.lineTo(px,py);
+    }
+    ctx.closePath();
+    const g = ctx.createLinearGradient(-r,-r,r,r);
+    g.addColorStop(0,'#7b6b5f'); g.addColorStop(1,'#3b2f26');
+    ctx.fillStyle = g; ctx.fill();
+    // тень
+    ctx.beginPath(); ctx.ellipse(-r*0.2, -r*0.3, r*0.35, r*0.25, 0,0,Math.PI*2); ctx.fillStyle='rgba(0,0,0,0.12)'; ctx.fill();
+    ctx.restore();
+  }
+
+  // инициализация
+  function showWelcome(){
+    showPanel('Space Dodger', 'Нажмите «Запустить заново» или пробел, чтобы начать<br><div style="margin-top:8px;font-size:13px;color:#9aa4b2">Управление: ← → или A D. На мобильных — нажимай по сторонам экрана.</div>');
+  }
+
+  showWelcome();
+
+  // старт по пробелу или кнопке
+  window.addEventListener('keydown', e => { if(e.key === ' ' || e.key === 'Spacebar'){ if(!running) { start(); } } });
+
+})();
+</script>
+</body>
+</html>
